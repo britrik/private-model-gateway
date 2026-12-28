@@ -24,7 +24,7 @@ jobs:
           git diff origin/${{ github.base_ref }}...HEAD \
             -- '*.ts' '*.tsx' '*.js' '*.css' '*.json' '*.yml' '*.yaml' '*.md' \
             ':!package-lock.json' ':!dist/**' ':!*.min.js' \
-            | head -c 40000 > pr.diff
+            > pr.diff
 
       - name: Post AI review
         env:
@@ -36,13 +36,14 @@ jobs:
           python3 << 'PYEOF'
           import os, json, urllib.request, urllib.error, subprocess, sys
 
-          diff = open('pr.diff').read().strip()
+          diff = open('pr.diff', encoding='utf-8', errors='replace').read().strip()
           if not diff:
               print("No reviewable diff - skipping.")
               sys.exit(0)
 
-          if len(diff) > 36000:
-              diff = diff[:36000] + "\n\n[diff truncated]"
+          cut = len(diff) > 120000
+          if cut:
+              diff = diff[:120000] + "\n\n[diff truncated]"
 
           pr_title = os.environ['PR_TITLE']
           api_key = os.environ.get('GLM_API_KEY', '').strip()
@@ -74,9 +75,13 @@ jobs:
           )
 
           payload = json.dumps({
-              "model": "glm-5-turbo",
+              # glm-5-turbo is answered by glm-5.3-flash, which always thinks before it writes. At the
+              # default effort it spent the whole token limit thinking and returned no review.
+              "model": "glm-5.3-flash",
+              "thinking": {"type": "enabled"},
+              "reasoning_effort": "low",
               "messages": [{"role": "user", "content": prompt}],
-              "max_tokens": 4096,
+              "max_tokens": 16384,
               "temperature": 0.2,
           }).encode()
 
@@ -90,22 +95,28 @@ jobs:
           )
 
           try:
-              with urllib.request.urlopen(req, timeout=60) as resp:
+              with urllib.request.urlopen(req, timeout=300) as resp:
                   data = json.loads(resp.read())
           except urllib.error.HTTPError as e:
               body = e.read().decode('utf-8', errors='replace')
-              print(f"GLM API HTTP {e.code} error: {body}")
+              print(f"::warning title=AI review::No review was made: GLM API HTTP {e.code}: {body[:300]!r}")
               sys.exit(0)
           except Exception as e:
-              print(f"GLM API error: {e}")
+              print(f"::warning title=AI review::No review was made: GLM API error ({type(e).__name__}: {e}).")
               sys.exit(0)
 
-          msg = data["choices"][0]["message"]
-          review = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+          choice = data["choices"][0]
+          finish = choice.get("finish_reason")
+          # Never fall back to reasoning_content: that is the model's unfinished thinking, not a review.
+          review = (choice["message"].get("content") or "").strip()
+          print(f"model={data.get('model')} finish={finish} usage={json.dumps(data.get('usage'))}")
           if not review:
-              print("GLM returned empty content - skipping comment.")
-              print(f"Full response: {json.dumps(data)}")
+              print(f"::warning title=AI review::No review was made: the model returned no text (finish: {finish}).")
               sys.exit(0)
+          if cut:
+              review += "\n\n_Note: only the first 120,000 characters of the diff were reviewed._"
+          if finish == "length":
+              review += "\n\n_Note: this review was cut off at the length limit._"
           subprocess.run(
               ["gh", "pr", "comment", os.environ["PR_NUMBER"], "--body", review],
               check=True,
