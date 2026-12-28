@@ -49,7 +49,7 @@ jobs:
           api_key = os.environ.get('GLM_API_KEY', '').strip()
 
           if not api_key:
-              print("GLM_API_KEY secret not set - skipping AI review.")
+              print("::warning title=AI review::GLM_API_KEY is not set, so no review was made.")
               sys.exit(0)
 
           prompt = (
